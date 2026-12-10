@@ -1,25 +1,25 @@
 """
-AJ LoRA Trainer — Phase 7 Engine
+AJ LoRA Trainer — Phase 7+ Engine
 
-QLoRA fine-tuning on the accumulated interaction data in data/my_jarvis_data.jsonl.
-Designed for a 4 GB VRAM budget (RTX 2050) using 4-bit quantization + PEFT LoRA.
-
-Chunk system:
-  - Reads exactly TRAINING_CHUNK_SIZE new examples (past the stored cursor).
-  - Refuses to start if fewer than one full chunk is available.
-  - Advances the cursor file after a successful run so examples are never
-    trained on twice.
-
-The base model is loaded from HuggingFace (not the GGUF file — GGUF cannot be
-fine-tuned directly). The LoRA adapter is saved to models/lora_adapter/.
+Domain-scoped 4-bit NF4 QLoRA fine-tuning designed for a strict 4 GB VRAM budget
+(RTX 2050) with:
+- Outcome filtering (skips `rejected` and malformed turns via training_logger.is_record_trainable)
+- Domain isolation (general vs. storage_organizer datasets, cursors, and adapters)
+- VRAMArbiter lease acquisition & clean release
+- Automatic GGUF conversion + Adapter Evaluation & Rollback Gate
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import logging
 import os
+import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Tuple
 
 try:
     from dotenv import load_dotenv
@@ -28,242 +28,284 @@ except ImportError:
     pass
 
 import config
+from core.adapter_eval import backup_existing_adapter, evaluate_adapter, rollback_adapter
+from core.training_logger import is_record_trainable
+from core.vram_arbiter import get_vram_arbiter
 
-# Training log — idle_monitor pipes stdout here, so use print() for progress
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("LoRATrainer")
 
 
-# ---------------------------------------------------------------------------
-# Chunk helpers
-# ---------------------------------------------------------------------------
-
-def _read_cursor() -> int:
-    path = config.TRAINING_CURSOR_FILE
+def _read_cursor(domain: str = "general") -> int:
+    path = config.get_domain_cursor_path(domain)
     if not path.exists():
         return 0
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f).get("cursor", 0)
+            return int(json.load(f).get("cursor", 0))
     except Exception:
         return 0
 
 
-def _write_cursor(new_cursor: int):
-    config.TRAINING_CURSOR_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(config.TRAINING_CURSOR_FILE, "w", encoding="utf-8") as f:
-        json.dump({"cursor": new_cursor, "last_trained": datetime.utcnow().isoformat()}, f)
+def _write_cursor(new_cursor: int, domain: str = "general") -> None:
+    path = config.get_domain_cursor_path(domain)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "cursor": new_cursor,
+                "domain": domain,
+                "last_trained": datetime.now(timezone.utc).isoformat(),
+            },
+            f,
+        )
 
 
-def load_chunk() -> list[dict]:
+def count_trainable_examples(domain: str = "general") -> Tuple[int, int]:
     """
-    Read exactly TRAINING_CHUNK_SIZE examples starting from the current cursor.
-    Returns an empty list if fewer than one full chunk is available.
+    Count total raw lines and trainable (non-rejected, valid) examples past the cursor.
+    Returns (total_lines, trainable_past_cursor).
     """
-    path = config.DATASET_PATH
+    path = config.get_domain_dataset_path(domain)
     if not path.exists():
-        logger.error(f"Dataset not found: {path}")
-        return []
+        return 0, 0
 
-    cursor = _read_cursor()
+    cursor = _read_cursor(domain)
+    total = 0
+    trainable_new = 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for i, raw in enumerate(f):
+                line = raw.strip()
+                if not line:
+                    continue
+                total = i + 1
+                if i < cursor:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if is_record_trainable(rec):
+                    trainable_new += 1
+    except Exception:
+        return 0, 0
+    return total, trainable_new
+
+
+def load_chunk(domain: str = "general") -> Tuple[list[dict], int]:
+    """
+    Read up to TRAINING_CHUNK_SIZE valid, non-rejected examples past the cursor.
+    Returns (chunk_records, next_line_cursor).
+    If fewer than TRAINING_CHUNK_SIZE trainable records exist, returns ([], cursor).
+    """
+    path = config.get_domain_dataset_path(domain)
+    cursor = _read_cursor(domain)
+    if not path.exists():
+        logger.error(f"Dataset not found for domain='{domain}': {path}")
+        return [], cursor
+
     chunk_size = config.TRAINING_CHUNK_SIZE
-    chunk = []
+    chunk: list[dict] = []
+    last_line_idx = cursor
 
     with open(path, "r", encoding="utf-8") as f:
-        for i, line in enumerate(f):
+        for i, raw in enumerate(f):
             if i < cursor:
-                continue                  # skip already-consumed examples
-            line = line.strip()
+                continue
+            last_line_idx = i + 1
+            line = raw.strip()
             if not line:
                 continue
             try:
                 record = json.loads(line)
-                record.pop("_meta", None)
-                messages = record.get("messages")
-                if not isinstance(messages, list) or len(messages) == 0:
-                    continue
-                if not all(isinstance(m, dict) and "role" in m and isinstance(m.get("content"), str) for m in messages):
-                    continue
-                chunk.append(record)
             except Exception:
                 continue
+
+            if not is_record_trainable(record):
+                continue
+
+            record.pop("_meta", None)
+            chunk.append(record)
             if len(chunk) >= chunk_size:
                 break
 
     if len(chunk) < chunk_size:
         logger.info(
-            f"Only {len(chunk)} new examples available "
-            f"(need {chunk_size}). Aborting — will retry next idle window."
+            f"[{domain}] Only {len(chunk)} trainable examples past cursor={cursor} "
+            f"(need {chunk_size}). Will retry next idle window."
         )
-        return []
+        return [], cursor
 
-    logger.info(f"Loaded chunk: examples {cursor} → {cursor + len(chunk)}")
-    return chunk
+    logger.info(f"[{domain}] Loaded {len(chunk)} trainable examples (cursor {cursor} -> {last_line_idx})")
+    return chunk, last_line_idx
 
 
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
+def _convert_peft_to_gguf(adapter_dir: Path) -> Path:
+    llama_cpp_dir = Path(__file__).parent.parent / "tools" / "llama.cpp"
+    if not llama_cpp_dir.exists():
+        logger.info("Cloning llama.cpp for GGUF conversion script...")
+        subprocess.run(
+            ["git", "clone", "https://github.com/ggerganov/llama.cpp.git", str(llama_cpp_dir)],
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", str(llama_cpp_dir / "requirements.txt")],
+            check=True,
+        )
 
-def run_training():
+    convert_script = llama_cpp_dir / "convert_lora_to_gguf.py"
+    gguf_out = adapter_dir / "adapter_model.gguf"
+    subprocess.run(
+        [sys.executable, str(convert_script), str(adapter_dir), "--outfile", str(gguf_out)],
+        check=True,
+    )
+    return gguf_out
+
+
+def run_training(domain: str = "general", skip_live_eval: bool = False) -> bool:
     logger.info("=" * 55)
-    logger.info("AJ LoRA Training Run")
+    logger.info(f"AJ LoRA Training Run | domain={domain}")
     logger.info(f"Chunk size : {config.TRAINING_CHUNK_SIZE}")
     logger.info(f"LoRA r     : {config.LORA_R}")
     logger.info("=" * 55)
 
-    # ── 1. Load chunk ────────────────────────────────────────────────────────
-    chunk = load_chunk()
+    chunk, next_cursor = load_chunk(domain=domain)
     if not chunk:
-        logger.info("No full chunk available. Exiting.")
-        sys.exit(0)
+        logger.info("No full trainable chunk available. Exiting.")
+        return True
 
-    cursor_before = _read_cursor()
+    arbiter = get_vram_arbiter()
+    if not arbiter.acquire_training(domain=domain):
+        logger.warning("Could not acquire VRAM training lease (inference busy). Aborting.")
+        return False
 
-    # ── 2. Lazy-import heavy deps (only loaded when training actually starts) ─
     try:
-        import torch
-        from datasets import Dataset
-        from transformers import AutoTokenizer, AutoModelForCausalLM, TrainingArguments
-        from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-        from transformers import BitsAndBytesConfig
-    except ImportError as e:
-        logger.error(
-            f"Missing training dependency: {e}\n"
-            "Install with: pip install peft transformers datasets bitsandbytes accelerate"
+        try:
+            import torch
+            from datasets import Dataset
+            from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+            from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, Trainer, TrainingArguments
+        except ImportError as e:
+            logger.error(f"Missing training dependency: {e}")
+            return False
+
+        if not torch.cuda.is_available():
+            logger.error("CUDA is not available in PyTorch. 4-bit QLoRA training requires CUDA.")
+            return False
+
+        base_model_id = config.TRAINING_BASE_MODEL
+        adapter_dir = config.get_domain_adapter_dir(domain)
+        hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+
+        logger.info(f"Loading base model: {base_model_id}")
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
         )
-        sys.exit(1)
 
-    # Pre-flight check: CUDA required for 4-bit quantization on RTX 2050
-    if not torch.cuda.is_available():
-        logger.error(
-            "CUDA is not available in PyTorch. 4-bit QLoRA training requires an NVIDIA GPU with CUDA.\n"
-            "To install CUDA-enabled PyTorch in your virtual environment, run:\n"
-            "  uv pip install --python .\\venv\\Scripts\\python.exe --reinstall torch --index https://download.pytorch.org/whl/cu121"
+        tokenizer = AutoTokenizer.from_pretrained(base_model_id, token=hf_token)
+        tokenizer.pad_token = tokenizer.eos_token
+
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model_id,
+            quantization_config=bnb_config,
+            device_map="auto",
+            token=hf_token,
         )
-        sys.exit(1)
+        model.config.pad_token_id = tokenizer.pad_token_id
+        model = prepare_model_for_kbit_training(model)
 
-    # ── 3. Model & tokenizer ─────────────────────────────────────────────────
-    # Configurable base model (defaults to unsloth/gemma-2-2b-it for unauthenticated access)
-    BASE_MODEL = getattr(config, "TRAINING_BASE_MODEL", "unsloth/gemma-2-2b-it")
-    ADAPTER_DIR = config.MODELS_DIR / "lora_adapter"
-    hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+        lora_config = LoraConfig(
+            r=config.LORA_R,
+            lora_alpha=config.LORA_R * 2,
+            target_modules=config.LORA_TARGET_MODULES,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_config)
+        model.print_trainable_parameters()
 
-    logger.info(f"Loading base model: {BASE_MODEL}")
+        def format_example(example: dict) -> str:
+            parts = []
+            for msg in example.get("messages", []):
+                role = "user" if msg["role"] == "user" else "model"
+                parts.append(f"<start_of_turn>{role}\n{msg['content']}<end_of_turn>")
+            return "\n".join(parts)
 
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.float16,
-    )
+        texts = [format_example(ex) for ex in chunk]
+        tokenised = tokenizer(
+            texts,
+            truncation=True,
+            max_length=config.TRAINING_MAX_LENGTH,
+            padding="max_length",
+            return_tensors="pt",
+        )
+        tokenised["labels"] = tokenised["input_ids"].clone()
+        dataset = Dataset.from_dict({k: v.tolist() for k, v in tokenised.items()})
 
-    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, token=hf_token)
-    tokenizer.pad_token = tokenizer.eos_token
+        args = TrainingArguments(
+            output_dir=str(adapter_dir),
+            per_device_train_batch_size=config.TRAINING_BATCH_SIZE,
+            gradient_accumulation_steps=8,
+            num_train_epochs=1,
+            learning_rate=2e-4,
+            fp16=True,
+            logging_steps=1,
+            save_strategy="no",
+            optim="paged_adamw_8bit",
+            report_to="none",
+        )
 
-    model = AutoModelForCausalLM.from_pretrained(
-        BASE_MODEL,
-        quantization_config=bnb_config,
-        device_map="auto",          # auto-places on RTX 2050
-        token=hf_token,
-    )
-    model.config.pad_token_id = tokenizer.pad_token_id
-    model = prepare_model_for_kbit_training(model)
+        trainer = Trainer(model=model, args=args, train_dataset=dataset)
+        logger.info("Training started...")
+        trainer.train()
+        logger.info("Training complete.")
 
-    # ── 4. LoRA config ───────────────────────────────────────────────────────
-    lora_config = LoraConfig(
-        r=config.LORA_R,            # rank (128 from config)
-        lora_alpha=config.LORA_R * 2,
-        target_modules=config.LORA_TARGET_MODULES,
-        lora_dropout=0.05,
-        bias="none",
-        task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora_config)
-    model.print_trainable_parameters()
+        backup_path = backup_existing_adapter(domain=domain)
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(adapter_dir))
+        tokenizer.save_pretrained(str(adapter_dir))
+        logger.info(f"PEFT LoRA adapter saved to {adapter_dir}")
 
-    # ── 5. Tokenise chunk ────────────────────────────────────────────────────
-    def format_example(example: dict) -> str:
-        """Convert a messages record back into a Gemma prompt string."""
-        parts = []
-        for msg in example.get("messages", []):
-            role = "user" if msg["role"] == "user" else "model"
-            parts.append(f"<start_of_turn>{role}\n{msg['content']}<end_of_turn>")
-        return "\n".join(parts)
+        # Release training model from VRAM before running GGUF eval probes
+        del trainer
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-    texts = [format_example(ex) for ex in chunk]
-    tokenised = tokenizer(
-        texts,
-        truncation=True,
-        max_length=getattr(config, "TRAINING_MAX_LENGTH", 1024),
-        padding="max_length",
-        return_tensors="pt",
-    )
-    tokenised["labels"] = tokenised["input_ids"].clone()
+        try:
+            gguf_out = _convert_peft_to_gguf(adapter_dir)
+            logger.info(f"Converted LoRA to GGUF: {gguf_out}")
+        except subprocess.CalledProcessError as exc:
+            logger.error(f"Failed to convert LoRA to GGUF: {exc}")
+            rollback_adapter(domain=domain, backup_path=backup_path)
+            return False
 
-    dataset = Dataset.from_dict({k: v.tolist() for k, v in tokenised.items()})
+        eval_result = evaluate_adapter(
+            gguf_out,
+            domain=domain,
+            backup_path=backup_path,
+            run_live_probes=not skip_live_eval,
+        )
+        if not eval_result.passed:
+            logger.error(f"Adapter evaluation failed: {eval_result.reason} (rolled_back={eval_result.rolled_back})")
+            return False
 
-    # ── 6. TrainingArguments — tuned for 4 GB VRAM ──────────────────────────
-    args = TrainingArguments(
-        output_dir=str(ADAPTER_DIR),
-        per_device_train_batch_size=1,       # VRAM budget: 1 sample at a time
-        gradient_accumulation_steps=8,       # effective batch = 8
-        num_train_epochs=1,                  # one pass per chunk
-        learning_rate=2e-4,
-        fp16=True,
-        logging_steps=1,
-        save_strategy="no",                  # save manually after run
-        optim="paged_adamw_8bit",            # 8-bit optimizer saves ~1 GB VRAM
-        report_to="none",
-    )
-
-    # ── 7. Train ─────────────────────────────────────────────────────────────
-    from transformers import Trainer
-
-    trainer = Trainer(
-        model=model,
-        args=args,
-        train_dataset=dataset,
-    )
-
-    logger.info("Training started...")
-    trainer.train()
-    logger.info("Training complete.")
-
-    # ── 8. Save adapter + advance cursor ─────────────────────────────────────
-    ADAPTER_DIR.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(ADAPTER_DIR))
-    tokenizer.save_pretrained(str(ADAPTER_DIR))
-    logger.info(f"LoRA adapter saved to {ADAPTER_DIR}")
-
-    # === NEW: Auto-Convert to GGUF ===
-    logger.info("Starting GGUF conversion...")
-    import subprocess
-    import sys
-    llama_cpp_dir = Path(__file__).parent.parent / "tools" / "llama.cpp"
-    if not llama_cpp_dir.exists():
-        logger.info("Cloning llama.cpp for GGUF conversion script...")
-        subprocess.run(["git", "clone", "https://github.com/ggerganov/llama.cpp.git", str(llama_cpp_dir)], check=True)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(llama_cpp_dir / "requirements.txt")], check=True)
-    
-    convert_script = llama_cpp_dir / "convert_lora_to_gguf.py"
-    gguf_out = ADAPTER_DIR / "adapter_model.gguf"
-    try:
-        subprocess.run([
-            sys.executable, str(convert_script),
-            str(ADAPTER_DIR),
-            "--outfile", str(gguf_out)
-        ], check=True)
-        logger.info(f"Successfully converted LoRA to GGUF: {gguf_out}")
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Failed to convert LoRA to GGUF: {e}")
-    # =================================
-
-    new_cursor = cursor_before + len(chunk)
-    _write_cursor(new_cursor)
-    logger.info(f"Cursor advanced: {cursor_before} → {new_cursor}")
-    logger.info("Done. VRAM will be released when this process exits.")
+        _write_cursor(next_cursor, domain=domain)
+        logger.info(f"[{domain}] Cursor advanced -> {next_cursor}. Evaluation: {eval_result.reason}")
+        return True
+    finally:
+        arbiter.release("training")
 
 
 if __name__ == "__main__":
-    run_training()
+    parser = argparse.ArgumentParser(description="AJ QLoRA Trainer")
+    parser.add_argument("--domain", default="general")
+    parser.add_argument("--skip-live-eval", action="store_true")
+    args = parser.parse_args()
+    ok = run_training(domain=args.domain, skip_live_eval=args.skip_live_eval)
+    sys.exit(0 if ok else 1)

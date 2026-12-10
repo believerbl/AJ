@@ -1,12 +1,12 @@
-import subprocess
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 
-logger = logging.getLogger(__name__)
+from tools.guardrails import analyze_os_command
 
-# Commands too dangerous to ever run, regardless of context
-FORBIDDEN = ["format", "del /s", "rmdir /s", "rm -rf", "shutdown", "rd /s"]
+logger = logging.getLogger(__name__)
 
 
 def run_os_control(command: str, timeout: int = 15) -> str:
@@ -15,47 +15,38 @@ def run_os_control(command: str, timeout: int = 15) -> str:
     Designed to be called by tool_node with the flat schema:
         {"tool": "os_control", "input": "<command or python code>"}
 
-    - If input looks like a Python script (contains newlines or 'import'),
-      it is written to a temp .py file and executed with the current venv Python.
-    - Otherwise it is treated as a raw shell command.
-    - stdout + stderr are always captured and returned as a string.
-    - Hard timeout of 15 s prevents runaway processes.
+    - Enforces guardrail blocklist via analyze_os_command before execution.
+    - Python scripts run via sys.executable (active venv) inside a temp .py file.
+    - Shell commands on Windows run via PowerShell (-NoProfile -NonInteractive).
+    - Hard timeout prevents runaway processes.
     """
-    if not command.strip():
-        return "Error: empty command."
+    risk = analyze_os_command(command)
+    if not risk.allowed:
+        return f"Error: {risk.reason}"
 
-    # Safety gate
-    for bad in FORBIDDEN:
-        if bad in command.lower():
-            return f"Error: blocked forbidden pattern '{bad}'."
-
-    is_script = "\n" in command or "import " in command
-
+    tmp_path = None
     try:
-        if is_script:
-            # Write to a temp file and run with venv Python
-            with tempfile.NamedTemporaryFile(suffix=".py", delete=False, mode="w") as f:
+        if risk.is_python_script:
+            with tempfile.NamedTemporaryFile(suffix=".py", delete=False, mode="w", encoding="utf-8") as f:
                 f.write(command)
                 tmp_path = f.name
 
-            logger.info(f"[os_control] running python script: {tmp_path}")
+            logger.info(f"[os_control] running python script via {sys.executable}: {tmp_path}")
             result = subprocess.run(
-                ["python", tmp_path],
+                [sys.executable, tmp_path],
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
             )
-            os.unlink(tmp_path)
         else:
             logger.info(f"[os_control] running shell command: {command}")
-            # On Windows, run via PowerShell so aliases like ls, pwd, cat work out of the box
             if os.name == "nt":
                 cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=timeout
+                    timeout=timeout,
                 )
             else:
                 result = subprocess.run(
@@ -63,10 +54,10 @@ def run_os_control(command: str, timeout: int = 15) -> str:
                     shell=True,
                     capture_output=True,
                     text=True,
-                    timeout=timeout
+                    timeout=timeout,
                 )
 
-        output = result.stdout
+        output = result.stdout or ""
         if result.stderr:
             output += f"\nSTDERR:\n{result.stderr}"
 
@@ -77,3 +68,9 @@ def run_os_control(command: str, timeout: int = 15) -> str:
     except Exception as e:
         logger.error(f"[os_control] failed: {e}")
         return f"Error: {e}"
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

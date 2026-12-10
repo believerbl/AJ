@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 *.gguf
 models/
+Others/
 data/
 AJ - Google Gemini.pdf
 
